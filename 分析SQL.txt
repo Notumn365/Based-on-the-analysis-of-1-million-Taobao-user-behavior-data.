@@ -1,0 +1,746 @@
+-- 数据预处理！！！
+-- 删除空白值 (未发现空白值)
+SELECT * FROM user_behavior WHERE user_id is NULL;
+SELECT * FROM user_behavior WHERE item_id is NULL;
+SELECT * FROM user_behavior WHERE category_id is NULL;
+SELECT * FROM user_behavior WHERE behavior_type is NULL;
+SELECT * FROM user_behavior WHERE timestamps is NULL;
+
+-- 查重
+SELECT user_id,item_id,timestamps FROM user_behavior
+GROUP BY user_id,item_id,timestamps
+HAVING COUNT(*)>1;
+
+-- 去重
+-- 先加入id字段 可以作为索引使用
+ALTER TABLE user_behavior ADD id INT FIRST;
+SELECT * FROM user_behavior LIMIT 5;
+ALTER TABLE user_behavior MODIFY id INT PRIMARY KEY auto_increment;
+
+-- 开始删除 删除所有检索结果的id的非最小值
+delete user_behavior from
+user_behavior,
+(
+select user_id,item_id,timestamps,min(id) id from user_behavior
+group by user_id,item_id,timestamps
+having count(*)>1
+) t2
+where user_behavior.user_id=t2.user_id
+and user_behavior.item_id=t2.item_id
+and user_behavior.timestamps=t2.timestamps
+and user_behavior.id>t2.id;
+
+-- 新增日期
+-- 更改buffer值
+SHOW VARIABLES LIKE '%_buffer%';
+SET GLOBAL innodb_buffer_pool_size=10700000000;
+
+alter table user_behavior add datetimes TIMESTAMP(0);
+UPDATE user_behavior set datetimes=FROM_UNIXTIME(timestamps);
+
+-- 查看是否更改成功
+SELECT * FROM user_behavior LIMIT 5;
+
+-- dates times hous （增加了这些字段）
+alter table user_behavior add dates char(10);
+alter table user_behavior add times char(8);
+alter table user_behavior add hours char(2);
+UPDATE user_behavior set dates=SUBSTRING(datetimes,1,10);
+UPDATE user_behavior set times=SUBSTRING(datetimes,12,8);
+UPDATE user_behavior set hours=SUBSTRING(datetimes,12,2);
+SELECT * FROM user_behavior LIMIT 5;
+
+-- 去异常（时间异常）
+select max(datetimes),min(datetimes) from user_behavior;
+delete from user_behavior
+where datetimes<'2017-11-25 00:00:00'
+or datetimes>'2017-12-03 23:59:59';
+
+-- 数据概览
+desc user_behavior;
+select * from user_behavior limit 5;
+select count(1) from user_behavior;  -- 100095496条数据
+
+
+-- 获客情况！！！
+-- 创建临时表
+create table temp_behavior like user_behavior;
+
+-- 截取十万条数据注入临时表
+insert into temp_behavior
+select * from user_behavior limit 100000;
+
+select * from temp_behavior;
+
+-- pv  pageview
+select dates,
+count(*)'pv'  -- 列命名为pv
+from temp_behavior
+where behavior_type='pv'
+GROUP BY dates;
+
+-- uv unique visitor
+select dates,
+count(distinct user_id)'uv'  -- 列命名为uv
+from temp_behavior
+where behavior_type='pv'
+GROUP BY dates;
+
+--  计算浏览深度pv/uv
+select dates,
+count(*)'pv',
+count(distinct user_id)'uv',
+round(count(*)/count(distinct user_id),1)'pv/uv'
+from temp_behavior
+where behavior_type='pv'
+GROUP BY dates;
+
+-- 处理真实数据
+CREATE TABLE pv_uv_puv( -- 建表
+dates char(10),
+pv int(9),
+uv int(9),
+puv decimal(10,1)
+);
+desc pv_uv_puv;
+-- 开始插入
+insert into pv_uv_puv
+select dates,
+count(*)'pv',
+count(distinct user_id)'uv',
+round(count(*)/count(distinct user_id),1)'pv/uv'
+from user_behavior
+where behavior_type='pv'
+GROUP BY dates;
+
+select * from pv_uv_puv;
+delete from pv_uv_puv where dates is null;
+select * from user_behavior where dates is null;
+delete from user_behavior where dates is null; -- 删除异常数据
+
+
+--  留存情况！！！
+-- 留存情况分析，由于数据没有注册情况，所以计算日留存活跃情况
+select user_id,dates
+from temp_behavior
+group by user_id,dates;
+
+-- 采用自关联方式
+select * from
+(select user_id,dates
+from temp_behavior
+group by user_id,dates
+) a,
+(select user_id,dates
+from temp_behavior
+group by user_id,dates
+) b
+where a.user_id=b.user_id;
+
+-- 筛选可用条件
+select * from
+(select user_id,dates
+from temp_behavior
+group by user_id,dates
+) a,
+(select user_id,dates
+from temp_behavior
+group by user_id,dates
+) b
+where a.user_id=b.user_id and a.dates<b.dates;
+
+-- 留存情况
+select a.dates
+,count(if(datediff(b.dates,a.dates)=0,b.user_id,null)) retention_0
+,count(if(datediff(b.dates,a.dates)=1,b.user_id,null)) retention_1 
+,count(if(datediff(b.dates,a.dates)=3,b.user_id,null)) retention_3 from -- 仅作示例
+(select user_id,dates
+from temp_behavior
+group by user_id,dates
+) a,
+(select user_id,dates
+from temp_behavior
+group by user_id,dates
+) b
+where a.user_id=b.user_id and a.dates<=b.dates
+group by a.dates;
+
+-- 留存率计算
+select a.dates
+,count(if(datediff(b.dates,a.dates)=1,b.user_id,null))/count(if(datediff(b.dates,a.dates)=0,b.user_id,null)) retention_1 from
+(select user_id,dates
+from temp_behavior
+group by user_id,dates
+) a,
+(select user_id,dates
+from temp_behavior
+group by user_id,dates
+) b
+where a.user_id=b.user_id and a.dates<=b.dates
+group by a.dates;
+
+-- 保存结果(demo)
+create table retention_rate_demo
+(
+dates char(10),
+retention_1 float
+);
+
+insert into retention_rate_demo
+select a.dates
+,count(if(datediff(b.dates,a.dates)=1,b.user_id,null))/count(if(datediff(b.dates,a.dates)=0,b.user_id,null)) retention_1 from
+(select user_id,dates
+from temp_behavior
+group by user_id,dates
+) a,
+(select user_id,dates
+from temp_behavior
+group by user_id,dates
+) b
+where a.user_id=b.user_id and a.dates<=b.dates
+group by a.dates;
+
+select * from retention_rate_demo;
+
+-- 保存结果(正式)
+create table retention_rate
+(
+dates char(10),
+retention_1 float
+);
+
+insert into retention_rate
+select a.dates
+,count(if(datediff(b.dates,a.dates)=1,b.user_id,null))/count(if(datediff(b.dates,a.dates)=0,b.user_id,null)) retention_1 from
+(select user_id,dates
+from user_behavior
+group by user_id,dates
+) a,
+(select user_id,dates
+from user_behavior
+group by user_id,dates
+) b
+where a.user_id=b.user_id and a.dates<=b.dates
+group by a.dates;
+
+select * from retention_rate;
+
+-- 跳失率
+-- 跳失用户 --88位
+select count(*) from
+(
+select user_id from user_behavior
+group by user_id
+having count(behavior_type)=1
+) a;
+
+select sum(pv) from pv_uv_puv;
+-- 88/89660670
+
+
+-- 时间序列分析！！！
+-- 统计日期-小时行为
+select dates,hours,
+count(if(behavior_type='pv',behavior_type,null)) 'pv',
+count(if(behavior_type='cart',behavior_type,null)) 'cart',
+count(if(behavior_type='fav',behavior_type,null)) 'fav',
+count(if(behavior_type='buy',behavior_type,null)) 'buy'
+from temp_behavior
+group by dates,hours
+order by dates,hours;
+
+-- 建表存储
+create table date_hour_behavior(
+dates char(10),
+hours char(2),
+pv int,
+cart int,
+fav int,
+buy int);
+
+desc date_hour_behavior;
+
+-- 原表结果插入
+insert into date_hour_behavior
+select dates,hours,
+count(if(behavior_type='pv',behavior_type,null)) 'pv',
+count(if(behavior_type='cart',behavior_type,null)) 'cart',
+count(if(behavior_type='fav',behavior_type,null)) 'fav',
+count(if(behavior_type='buy',behavior_type,null)) 'buy'
+from user_behavior
+group by dates,hours
+order by dates,hours;
+
+select * from date_hour_behavior;
+
+
+-- 用户转化率分析！！！
+-- 统计各类行为用户数量
+select behavior_type
+,count(distinct user_id) user_num
+from temp_behavior
+GROUP BY behavior_type
+ORDER BY behavior_type desc;
+
+-- 存储结果
+create table behavior_user_num
+(
+behavior_type varchar(5),
+user_num int
+);
+
+insert into behavior_user_num
+select behavior_type
+,count(distinct user_id) user_num
+from user_behavior
+GROUP BY behavior_type
+ORDER BY behavior_type desc;
+
+select * FROM behavior_user_num;
+
+select 672404/984105 -- 0.6833  从用户角度分析购买率
+
+-- 从行为角度分析
+select behavior_type
+,count(*) user_num
+from temp_behavior
+GROUP BY behavior_type
+ORDER BY behavior_type desc;
+
+-- 存储结果
+create table behavior_num
+(
+behavior_type varchar(5),
+behavior_count_num int
+);
+
+insert into behavior_num
+select behavior_type
+,count(*) behavior_count_num
+from user_behavior
+GROUP BY behavior_type
+ORDER BY behavior_type desc;
+
+select * FROM behavior_num;
+
+select 2015807/89660670 -- =0.0225 浏览行为购买率（buy/pv）
+select (2888256+5530445)/89660670 -- =0.0939 浏览行为收藏加购量（(cart+fav)/pv）
+
+-- 行为路径分析！！！
+-- 创建用户行为视图
+create view user_behavior_view as
+select user_id,item_id,
+count(if(behavior_type='pv',behavior_type,null)) 'pv',
+count(if(behavior_type='fav',behavior_type,null)) 'fav',
+count(if(behavior_type='cart',behavior_type,null)) 'cart',
+count(if(behavior_type='buy',behavior_type,null)) 'buy'
+from temp_behavior
+GROUP BY user_id,item_id;
+
+select * from user_behavior_view;
+
+-- 用户行为标准化  并  存为用户行为标准化视图 这个视图并没有记录浏览了多少次（行为次数），只记录有无行为
+create view user_behavior_standard as
+select user_id,item_id,
+(case when pv>0 then 1 else 0 end) 浏览了,
+(case when fav>0 then 1 else 0 end) 收藏了,
+(case when cart>0 then 1 else 0 end) 加购了,
+(case when buy>0 then 1 else 0 end) 购买了
+from user_behavior_view;
+
+select * from user_behavior_standard;
+
+-- drop view user_behavior_standard;
+
+-- 拼接路径类型 并存储，只需要购买的数据
+create view user_behavior_path as
+select *,
+concat(浏览了,收藏了,加购了,购买了) 购买路径类型
+from user_behavior_standard as a
+WHERE a.购买了>0;
+
+select * from user_behavior_path;
+-- drop view path_count;
+
+-- 统计各类购买行为路径数量
+create view path_count as
+select 购买路径类型
+,count(*) as 数量
+from user_behavior_path
+group by 购买路径类型
+order by 数量 desc;
+
+select * from path_count;
+
+/*create table path_count(
+购买路径类型 VARCHAR(44),
+数量 INT
+);
+insert into path_count (购买路径类型,数量)
+values ('1001',923),
+('0001',772),
+('1011',194),
+('0011',71),
+('1101',61),
+('0101',20),
+('1111',16),
+('0111',2);
+该段代码为数据支撑，由于MySQL版本问题，该段查询无法正确运行
+会自动断开数据库连接
+解决办法：直接用该段代码建立视图，不要运行select语句，
+直接在下一步对该视图进行处理时调用该视图，让计算机自行进行递归运算
+*/
+
+
+-- 用户购买行为路径中文化
+
+create table renhua(  -- 人话
+path_type char(4),
+description varchar(40));
+
+insert into renhua
+values('0001','直接购买了'),
+('1001','浏览后购买了'),
+('0011','加购后购买了'),
+('1011','浏览加购后购买了'),
+('0101','收藏后购买了'),
+('1101','浏览收藏后购买了'),
+('0111','收藏加购后购买了'),
+('1111','浏览收藏加购后购买了');
+
+select * from renhua;
+
+select * from path_count p 
+join renhua r 
+on p.购买路径类型=r.path_type 
+order by 数量 desc;
+
+-- 存储
+create table path_result(
+path_type char(4),
+description varchar(40),
+num int);
+
+create view user_behavior_view as
+select user_id,item_id
+,count(if(behavior_type='pv',behavior_type,null)) 'pv'
+,count(if(behavior_type='fav',behavior_type,null)) 'fav'
+,count(if(behavior_type='cart',behavior_type,null)) 'cart'
+,count(if(behavior_type='buy',behavior_type,null)) 'buy'
+from user_behavior
+group by user_id,item_id;
+
+-- 用户行为标准化  
+create view user_behavior_standard as
+select user_id
+,item_id
+,(case when pv>0 then 1 else 0 end) 浏览了
+,(case when fav>0 then 1 else 0 end) 收藏了
+,(case when cart>0 then 1 else 0 end) 加购了
+,(case when buy>0 then 1 else 0 end) 购买了
+from user_behavior_view;
+
+-- 路径类型 
+create view user_behavior_path as
+select *,
+concat(浏览了,收藏了,加购了,购买了) 购买路径类型
+from user_behavior_standard as a
+where a.购买了>0;
+
+SELECT * from user_behavior_path limit 5;
+-- 统计各类购买行为数量 
+create view path_count_new as
+select 购买路径类型
+,count(*) 数量
+from user_behavior_path
+group by 购买路径类型
+order by 数量 desc;
+
+insert into path_result
+select path_type,description,数量 from
+path_count_new p 
+join renhua r 
+on p.购买路径类型=r.path_type 
+order by 数量 desc
+
+select * from path_result
+
+-- 运算
+select sum(buy)
+from user_behavior_view
+where buy>0 and fav=0 and cart=0
+
+select sum(buy)
+from user_behavior_view
+where buy>0 and fav=0 and cart=0;
+
+-- 1528016
+
+SELECT 2015807-1528016 -- 487791  使用收藏、加购功能并购买的用户数量
+
+
+-- RFM模型！！！
+-- 使用RFM模型进行用户定位分析
+-- 由于数据中没有购买金额，仅对R\F进行分析
+-- R为最近一次消费时间
+-- F为消费频率
+-- 根据这两个指标将用户分为四个类型
+-- 价值用户（R大F大）
+-- 发展用户（R大F小）
+-- 保持用户（R小F大）
+-- 挽留用户（R小F小）
+
+-- 最近购买时间 
+select user_id
+,max(dates) '最近购买时间'
+from temp_behavior
+where behavior_type='buy'
+group by user_id
+order by 2 desc;
+
+-- 购买次数 
+select user_id
+,count(user_id) '购买次数'
+from temp_behavior
+where behavior_type='buy'
+group by user_id
+order by 2 desc;
+
+-- 统一 合并以上两表
+select user_id
+,count(user_id) '购买次数'
+,max(dates) '最近购买时间'
+from user_behavior
+where behavior_type='buy'
+group by user_id
+order by 2 desc,3 desc;
+
+-- 存储
+drop table if exists rfm_model;
+create table rfm_model(
+user_id int,
+frequency int,
+recent char(10)
+);
+
+insert into rfm_model
+select user_id
+,count(user_id) '购买次数'
+,max(dates) '最近购买时间'
+from user_behavior
+where behavior_type='buy'
+group by user_id
+order by 2 desc,3 desc;
+
+-- 根据购买次数对用户进行分层 
+alter table rfm_model add column fscore int;
+
+update rfm_model
+set fscore = case
+when frequency between 100 and 262 then 5
+when frequency between 50 and 99 then 4
+when frequency between 20 and 49 then 3
+when frequency between 5 and 20 then 2
+else 1
+end
+
+-- 根据最近购买时间对用户进行分层 
+alter table rfm_model add column rscore int;
+
+update rfm_model
+set rscore = case
+when recent = '2017-12-03' then 5
+when recent in ('2017-12-01','2017-12-02') then 4
+when recent in ('2017-11-29','2017-11-30') then 3
+when recent in ('2017-11-27','2017-11-28') then 2
+else 1
+end
+
+select * from rfm_model
+
+-- 分层
+set @f_avg=null;
+set @r_avg=null;
+select avg(fscore) into @f_avg from rfm_model;
+select avg(rscore) into @r_avg from rfm_model;
+
+select *
+,(case
+when fscore>@f_avg and rscore>@r_avg then '价值用户'
+when fscore>@f_avg and rscore<@r_avg then '保持用户'
+when fscore<@f_avg and rscore>@r_avg then '发展用户'
+when fscore<@f_avg and rscore<@r_avg then '挽留用户'
+end) class
+from rfm_model
+
+-- 插入
+alter table rfm_model add column class varchar(40);
+update rfm_model
+set class = case
+when fscore>@f_avg and rscore>@r_avg then '价值用户'
+when fscore>@f_avg and rscore<@r_avg then '保持用户'
+when fscore<@f_avg and rscore>@r_avg then '发展用户'
+when fscore<@f_avg and rscore<@r_avg then '挽留用户'
+end
+
+
+-- 统计各分区用户数
+select class,count(user_id) from rfm_model
+group by class
+
+
+-- 商品按热度分类！！！
+-- 统计商品的热门品类、热门商品、热门品类热门商品
+-- 以品类/商品浏览量pv作为热度指标
+-- 品类
+select category_id
+,count(if(behavior_type='pv',behavior_type,null)) '品类浏览量'
+from temp_behavior
+GROUP BY category_id
+order by 2 desc
+limit 10
+
+-- 商品
+select item_id
+,count(if(behavior_type='pv',behavior_type,null)) '商品浏览量'
+from temp_behavior
+GROUP BY item_id
+order by 2 desc
+limit 10
+
+-- 品类下商品浏览量
+select category_id,item_id,
+品类商品浏览量 from
+(
+select category_id,item_id
+,count(if(behavior_type='pv',behavior_type,null)) '品类商品浏览量'
+-- ,rank()over(partition by category_id order by '品类商品浏览量' desc) r
+,rank()over(partition by category_id order by count(if(behavior_type='pv',behavior_type,null)) desc) r
+from temp_behavior
+GROUP BY category_id,item_id
+order by 3 desc
+) a
+where a.r = 1
+order by a.品类商品浏览量 desc
+limit 10
+
+-- 存储 
+
+create table popular_categories(
+category_id int,
+pv int);
+create table popular_items(
+item_id int,
+pv int);
+create table popular_cateitems(
+category_id int,
+item_id int,
+pv int);
+
+
+insert into popular_categories
+select category_id
+,count(if(behavior_type='pv',behavior_type,null)) '品类浏览量'
+from user_behavior
+GROUP BY category_id
+order by 2 desc
+limit 10;
+
+
+insert into popular_items
+select item_id
+,count(if(behavior_type='pv',behavior_type,null)) '商品浏览量'
+from user_behavior
+GROUP BY item_id
+order by 2 desc
+limit 10;
+
+insert into popular_cateitems
+select category_id,item_id,
+品类商品浏览量 from
+(
+select category_id,item_id
+,count(if(behavior_type='pv',behavior_type,null)) '品类商品浏览量'
+,rank()over(partition by category_id order by '品类商品浏览量' desc) r
+from user_behavior
+GROUP BY category_id,item_id
+order by 3 desc
+) a
+where a.r = 1
+order by a.品类商品浏览量 desc
+limit 10;
+
+/*insert into popular_cateitems (category_id,item_id,pv)
+values (4756105,812879,30079),
+(3607361,3845720,25650),
+(3607361,138964,21103),
+(3607361,2331370,19482),
+(1080785,2032668,19141),
+(3848953,1535294,17840),
+(4818107,59883,17404),
+(4756105,4211339,17349),
+(2735466,3031354,17169),
+(1859277,3371523,17159);*/
+
+select * from popular_categories limit 10;
+select * from popular_items limit 10;
+select * from popular_cateitems limit 10;
+
+
+-- 商品转化率分析！！！
+-- 特定商品转化率
+select item_id
+,count(if(behavior_type='pv',behavior_type,null)) 'pv'
+,count(if(behavior_type='fav',behavior_type,null)) 'fav'
+,count(if(behavior_type='cart',behavior_type,null)) 'cart'
+,count(if(behavior_type='buy',behavior_type,null)) 'buy'
+,count(distinct if(behavior_type='buy',user_id,null))/count(distinct user_id) 商品转化率 -- 购买量除以总人数
+from temp_behavior
+group by item_id
+order by 商品转化率 desc
+
+
+-- 保存 
+create table item_detail(
+item_id int,
+pv int,
+fav int,
+cart int,
+buy int,
+user_buy_rate float);
+
+insert into item_detail
+select item_id
+,count(if(behavior_type='pv',behavior_type,null)) 'pv'
+,count(if(behavior_type='fav',behavior_type,null)) 'fav'
+,count(if(behavior_type='cart',behavior_type,null)) 'cart'
+,count(if(behavior_type='buy',behavior_type,null)) 'buy'
+,count(distinct if(behavior_type='buy',user_id,null))/count(distinct user_id) 商品转化率
+from user_behavior
+group by item_id
+order by 商品转化率 desc;
+
+select * from item_detail;
+
+-- 品类转化率 
+
+create table category_detail(
+category_id int,
+pv int,
+fav int,
+cart int,
+buy int,
+user_buy_rate float);
+
+insert into category_detail
+select category_id
+,count(if(behavior_type='pv',behavior_type,null)) 'pv'
+,count(if(behavior_type='fav',behavior_type,null)) 'fav'
+,count(if(behavior_type='cart',behavior_type,null)) 'cart'
+,count(if(behavior_type='buy',behavior_type,null)) 'buy'
+,count(distinct if(behavior_type='buy',user_id,null))/count(distinct user_id) 品类转化率
+from user_behavior
+group by category_id
+order by 品类转化率 desc;
+
+select * from category_detail;
